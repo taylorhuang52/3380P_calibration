@@ -142,6 +142,31 @@
   .file-chip button{
     background:none; border:none; color:var(--danger); cursor:pointer; font-size:13px; padding:0 2px;
   }
+  .file-chip.swap{ border-color:var(--amber-dim); }
+  .file-chip .swap-badge{
+    background:var(--amber-dim); color:var(--amber); border-radius:4px; padding:1px 6px; font-size:10px;
+    font-weight:700; margin-left:2px;
+  }
+
+  #swapBanner{
+    background:linear-gradient(180deg, rgba(255,176,32,0.07), var(--panel));
+    border:1px solid var(--amber-dim); border-radius:10px; padding:14px 18px; margin-bottom:22px;
+  }
+  #swapBanner .swtitle{
+    font-family:var(--mono); font-size:12.5px; color:var(--amber); font-weight:700; letter-spacing:.3px;
+    display:flex; align-items:center; gap:8px; margin-bottom:10px;
+  }
+  #swapBanner .swevent{
+    display:flex; gap:14px; align-items:baseline; padding:6px 0; border-top:1px solid var(--line-soft); font-size:12.5px;
+  }
+  #swapBanner .swevent:first-of-type{ border-top:none; }
+  #swapBanner .swdate{ font-family:var(--mono); color:var(--text-dim); min-width:150px; }
+  #swapBanner .swboard{
+    font-family:var(--mono); background:var(--panel-2); border:1px solid var(--line); border-radius:5px;
+    padding:1px 8px; color:var(--text); font-size:11px; margin-right:6px;
+  }
+  #swapBanner .swserial{ color:var(--text-dim); font-size:11px; }
+  #swapBanner .swserial b{ color:var(--safe); font-weight:600; }
 
   /* ---- summary cards ---- */
   .summary{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:22px; }
@@ -281,6 +306,10 @@
     <label style="color:var(--text-dim)">餘裕% = 讀值與最近上/下限的距離,佔整個規格範圍(上限−下限)的比例</label>
   </div>
 
+  <div id="swapSection" style="display:none;">
+    <div id="swapBanner"></div>
+  </div>
+
   <section>
     <h2>量測項目一覽(點列可展開趨勢圖)</h2>
     <div id="tableWrap"><div class="empty">尚未匯入任何 log,請先拖曳或選擇校正檔案</div></div>
@@ -349,7 +378,19 @@
     </div>
 
     <div class="doc-block">
-      <h3><span class="idx">4</span>已知限制</h3>
+      <h3><span class="idx">4</span>板卡更換偵測</h3>
+      <p>log 開頭會記錄每個模組的板卡序號(<code>MXPMU_BID</code>、<code>MXLPC_BID</code>、<code>MLDPS_BID</code>…)。工具會把每次匯入的 log 依時間排序後互相比對這些序號——<b>只要序號變了，就代表那個模組被換過實體板卡</b>，而不是原本那塊板子的讀值在漂移。</p>
+      <p>偵測到更換時，畫面上會出現兩個地方的提示：</p>
+      <ul>
+        <li>匯入清單裡，觸發更換的那份 log 檔案會多一個 <code>🔧 換板</code> 標籤。</li>
+        <li>上方會出現「硬體更換紀錄」提示卡，列出更換發生的時間、哪個模組、序號從哪裡變到哪裡。</li>
+        <li>在展開某個測項的趨勢圖時，如果它的時間範圍內剛好發生過換板，x 軸上該時間點會加上 🔧 標記，圖下方也會列出提醒文字。</li>
+      </ul>
+      <p style="color:var(--text-dim);font-size:12px;">📌 這是為了避免誤判：換板前後的讀值差異，反映的是「兩塊不同硬體」的差異，不代表同一塊板子正在老化——分析趨勢時請以換板時間點分段看待，不要跨越換板事件直接比較餘裕變化。</p>
+    </div>
+
+    <div class="doc-block">
+      <h3><span class="idx">5</span>已知限制</h3>
       <ul>
         <li>目前僅解析 <code>Expect = ... , Meas = ... , High/Low Limit = .../...</code> 格式的行,其他量測格式(例如 DIA log 裡的文字型 Passed 訊息)不會被抓取。</li>
         <li>溫度僅取每個板卡回報的 Max/Min 兩個彙總值,尚未逐顆晶片畫趨勢。</li>
@@ -368,9 +409,10 @@
   "use strict";
 
   // ---------------- state ----------------
-  const files = [];           // {name, timestamp, raw}
+  const files = [];           // {name, timestamp, raw, bids}
   const itemSeries = {};      // key -> {desc, points:[{t, expect, meas, high, low, fileName}]}
   const tempSeries = {};      // boardKey -> {points:[{t, max, min, avg}]}
+  let swapEvents = [];        // [{name, timestamp, changed:[{board, from, to}]}]
   let selectedKey = null;
   let detailChart = null;
   const tempCharts = {};
@@ -388,6 +430,9 @@
   const BOARD_RE = /(\w+)\s+board\s+(\d+)\s+temperature is\s+([\d.]+)/i;
   const MAXMIN_RE = /chip temperature,\s*max(?:\(ch-\d+\))?\s*is\s+([\d.]+).*?min(?:\(ch-\d+\))?\s*is\s+([\d.]+)/i;
   const TIME_RE = /Started\s+Time\s*=\s*(.+)/;
+  // Board serial (BID) lines, e.g. "MXLPC_BID[0 ] = 3380-MXLPC-32-0000-0A0L-040D-C13453(Sale: 2024-05-24)"
+  const BID_RE = /^([A-Za-z0-9]+)_BID(?:\s*\[[^\]]*\])?\s*=\s*([0-9A-Za-z#\-]+)/;
+  const BID_TRACK = ['MXBUS', 'STPCI', 'STPHI', 'MXPG3', 'MXPMU', 'MLDPS', 'MXLPC'];
 
   function parseLog(text, fname, fallbackIndex){
     const lines = text.split(/\r?\n/);
@@ -402,6 +447,7 @@
     const items = [];
     let currentBoard = null;
     const temps = [];
+    const bids = {};
 
     for(const rawLine of lines){
       const line = rawLine.trim();
@@ -414,6 +460,11 @@
         });
         continue;
       }
+      const bidm = line.match(BID_RE);
+      if(bidm && BID_TRACK.includes(bidm[1].toUpperCase())){
+        bids[bidm[1].toUpperCase()] = bidm[2];
+        continue;
+      }
       const bm = line.match(BOARD_RE);
       if(bm){ currentBoard = bm[1].toUpperCase()+'_'+bm[2]; continue; }
       const mm = line.match(MAXMIN_RE);
@@ -421,7 +472,33 @@
         temps.push({ board: currentBoard, max: parseFloat(mm[1]), min: parseFloat(mm[2]) });
       }
     }
-    return { timestamp, fname, items, temps };
+    return { timestamp, fname, items, temps, bids };
+  }
+
+  // ---------------- board-swap detection ----------------
+  // fileRecords: [{name, timestamp, bids}] sorted by time -> returns [{name, timestamp, changed:[{board, from, to}]}]
+  function detectSwaps(fileRecords){
+    const sorted = fileRecords.slice().sort((a,b)=>a.timestamp-b.timestamp);
+    const swaps = [];
+    let lastKnown = null;
+    for(const rec of sorted){
+      if(!rec.bids || Object.keys(rec.bids).length === 0) continue;
+      if(lastKnown){
+        const changed = [];
+        for(const board of BID_TRACK){
+          const prev = lastKnown[board];
+          const cur = rec.bids[board];
+          if(prev && cur && prev !== cur){
+            changed.push({ board, from: prev, to: cur });
+          }
+        }
+        if(changed.length > 0){
+          swaps.push({ name: rec.name, timestamp: rec.timestamp, changed });
+        }
+      }
+      lastKnown = Object.assign({}, lastKnown, rec.bids);
+    }
+    return swaps;
   }
 
   function ingest(parsed){
@@ -474,14 +551,21 @@
     return d.getFullYear()+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+String(d.getDate()).padStart(2,'0')+
            ' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
   }
+  function shortSerial(bidStr){
+    if(!bidStr) return '—';
+    const parts = bidStr.split('-');
+    return parts[parts.length-1] || bidStr;
+  }
 
   function renderFileList(){
     const wrap = document.getElementById('fileList');
     wrap.innerHTML = '';
     files.forEach((f, idx) => {
+      const swapHere = swapEvents.find(s => s.name === f.name && s.timestamp === f.timestamp);
       const chip = document.createElement('div');
-      chip.className = 'file-chip';
-      chip.innerHTML = `<span>📄 <b>${f.name}</b> — ${fmtDate(f.timestamp)}</span>`;
+      chip.className = 'file-chip' + (swapHere ? ' swap' : '');
+      chip.innerHTML = `<span>📄 <b>${escapeHtml(f.name)}</b> — ${fmtDate(f.timestamp)}</span>` +
+        (swapHere ? `<span class="swap-badge" title="偵測到板卡更換">🔧 換板</span>` : '');
       const btn = document.createElement('button');
       btn.textContent = '✕';
       btn.title = '移除此檔案';
@@ -491,14 +575,36 @@
     });
   }
 
+  function renderSwaps(){
+    const section = document.getElementById('swapSection');
+    const banner = document.getElementById('swapBanner');
+    if(swapEvents.length === 0){ section.style.display = 'none'; banner.innerHTML=''; return; }
+    section.style.display = 'block';
+    let html = `<div class="swtitle">🔧 偵測到 ${swapEvents.length} 次板卡更換 — 該時間點前後的趨勢屬於不同硬體,差異不代表同一塊板子的漂移</div>`;
+    swapEvents.forEach(ev => {
+      const boardsHtml = ev.changed.map(c =>
+        `<span><span class="swboard">${escapeHtml(c.board)}</span><span class="swserial">${escapeHtml(shortSerial(c.from))} → <b>${escapeHtml(shortSerial(c.to))}</b></span></span>`
+      ).join('　');
+      html += `<div class="swevent"><span class="swdate">${escapeHtml(ev.name)}<br>${fmtDate(ev.timestamp)}</span><span>${boardsHtml}</span></div>`;
+    });
+    banner.innerHTML = html;
+  }
+
   function rebuildAll(){
     // clear series and re-ingest from scratch (simplest correct approach on remove)
     Object.keys(itemSeries).forEach(k=>delete itemSeries[k]);
     Object.keys(tempSeries).forEach(k=>delete tempSeries[k]);
-    files.forEach((f,i)=> ingest(parseLog(f.raw, f.name, i)));
+    files.forEach((f,i)=>{
+      const parsed = parseLog(f.raw, f.name, i);
+      f.bids = parsed.bids;
+      f.timestamp = parsed.timestamp;
+      ingest(parsed);
+    });
+    swapEvents = detectSwaps(files.map(f => ({ name: f.name, timestamp: f.timestamp, bids: f.bids })));
     renderFileList();
     renderTable();
     renderTemps();
+    renderSwaps();
     if(selectedKey && itemSeries[selectedKey]) renderDetail(selectedKey);
     else { selectedKey = null; document.getElementById('detail').classList.remove('show'); }
   }
@@ -630,6 +736,17 @@
     ctx.fill();
   }
 
+  function swapNoteHtml(points){
+    if(points.length === 0) return '';
+    const tMin = points[0].t, tMax = points[points.length-1].t;
+    const relevant = swapEvents.filter(e => e.timestamp >= tMin && e.timestamp <= tMax);
+    if(relevant.length === 0) return '';
+    const lines = relevant.map(e =>
+      `🔧 ${fmtDate(e.timestamp)}：${e.changed.map(c=>escapeHtml(c.board)).join('、')} 已更換`
+    ).join('<br>');
+    return `<div style="margin-top:8px;padding:10px 12px;background:var(--panel-2);border:1px solid var(--amber-dim);border-radius:8px;font-family:var(--mono);font-size:11.5px;color:var(--amber);">${lines}<div style="color:var(--text-dim);margin-top:4px;">圖中 🔧 標記的時間點前後，此測項所在板卡並非同一塊硬體，比較時請留意。</div></div>`;
+  }
+
   function renderDetail(key){
     const s = itemSeries[key];
     if(!s) return;
@@ -648,13 +765,15 @@
         <span class="badge ${st.status}">${ {danger:'危險',warn:'警戒',safe:'正常',mon:'監測'}[st.status] }</span>
       </div>
       <canvas id="detailChart"></canvas>
+      ${swapNoteHtml(s.points)}
       <div class="gauge-row" id="gaugeRow"></div>
     `;
 
     const ctx = document.getElementById('detailChart').getContext('2d');
     if(detailChart) detailChart.destroy();
 
-    const labels = s.points.map(p => fmtDate(p.t));
+    const swapTimestamps = new Set(swapEvents.map(e => e.timestamp));
+    const labels = s.points.map(p => (swapTimestamps.has(p.t) ? '🔧 ' : '') + fmtDate(p.t));
     const measData = s.points.map(p => p.meas);
     const highData = s.points.map(p => p.high);
     const lowData = s.points.map(p => p.low);
